@@ -6,10 +6,13 @@ Supports: claude-3-5-sonnet, claude-3-haiku, claude-3-opus, claude-2, etc.
 
 import time
 import requests
-from .base import BaseProvider, ProviderResponse
+from .base import BaseProvider, ProviderResponse, RateLimiter
 
 CLAUDE_API_URL = "https://api.anthropic.com/v1/messages"
 ANTHROPIC_VERSION = "2023-06-01"
+
+# Default rate limit: 100 requests per minute for Claude
+DEFAULT_RATE_LIMIT = 100
 
 
 class ClaudeProvider(BaseProvider):
@@ -21,6 +24,11 @@ class ClaudeProvider(BaseProvider):
         self.timeout    = config.get("timeout", 60)
         self.max_tokens = config.get("max_tokens", 1024)
         self.temperature = config.get("temperature", 0.7)
+
+        # Initialize rate limiter (requests per minute)
+        rate_limit = config.get("rate_limit", DEFAULT_RATE_LIMIT)
+        if rate_limit > 0:
+            self.rate_limiter = RateLimiter(requests_per_minute=rate_limit)
 
     def _headers(self) -> dict:
         return {

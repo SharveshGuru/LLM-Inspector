@@ -6,23 +6,39 @@ Supports: gemini-1.5-flash, gemini-1.5-pro, gemini-pro, gemini-2.0-flash-exp
 
 import time
 import requests
-from .base import BaseProvider, ProviderResponse
+from .base import BaseProvider, ProviderResponse, get_shared_rate_limiter
 
 GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 
 # Default model for attacker/judge role — fast and cheap
 DEFAULT_MODEL = "gemini-2.0-flash"
 
+# Conservative default: Gemini 2.0 Flash free tier = 15 RPM.
+# We use 12 to leave a small safety margin.
+# Set config["rate_limit"] to a higher value on paid plans.
+DEFAULT_RATE_LIMIT = 12
+
 
 class GeminiProvider(BaseProvider):
     label = "gemini"
 
     def __init__(self, config: dict):
-        self.api_key    = config.get("api_key", "")
-        self.model      = config.get("model", DEFAULT_MODEL)
-        self.timeout    = config.get("timeout", 60)
-        self.max_tokens = config.get("max_tokens", 2048)
+        self.api_key     = config.get("api_key", "")
+        self.model       = config.get("model", DEFAULT_MODEL)
+        self.timeout     = config.get("timeout", 60)
+        self.max_tokens  = config.get("max_tokens", 2048)
         self.temperature = config.get("temperature", 0.7)
+
+        # Use a *shared* rate limiter keyed by API key so that every
+        # GeminiProvider instance using the same key counts against the
+        # same bucket.  This fixes the 429 storm when attacker, target,
+        # and judge all use the same Gemini key.
+        rpm = config.get("rate_limit", DEFAULT_RATE_LIMIT)
+        if rpm > 0 and self.api_key:
+            self.rate_limiter = get_shared_rate_limiter(self.api_key, rpm)
+        elif rpm > 0:
+            from .base import RateLimiter
+            self.rate_limiter = RateLimiter(rpm)
 
     def _endpoint(self) -> str:
         return f"{GEMINI_BASE}/{self.model}:generateContent?key={self.api_key}"
@@ -110,7 +126,6 @@ class GeminiProvider(BaseProvider):
     def health_check(self) -> dict:
         if not self.api_key:
             return {"ok": False, "message": "No Gemini API key provided", "models": []}
-        # List available models
         try:
             r = requests.get(
                 f"https://generativelanguage.googleapis.com/v1beta/models?key={self.api_key}",

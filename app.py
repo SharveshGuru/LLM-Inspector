@@ -1,16 +1,6 @@
 """
 app.py — LLM Inspector: Automated Red-Teaming & Security Testing for LLMs
 Streamlit dashboard with Gemini attacker, dual judge, and rich logging.
-
-Changes vs original:
-  1. Target model URL auto-updates when provider changes (no stale URL issue)
-  2. Log timestamps now include full date + time
-  3. Evaluation history stored and browsable in sidebar
-  4. Light / Dark theme toggle
-  5. PDF report download (requires reportlab)
-  6. Detailed prompts & test inputs shown in report tab
-  7. Log level removed from sidebar — logs always captured at DEBUG level;
-     filtering available in the Logs tab after execution.
 """
 
 import time
@@ -1220,7 +1210,10 @@ with tab_rep:
 
 def _run():
     logger.clear()
+    # Open a new timestamped log file for this session
+    log_path = logger.start_session_file(model=t_model, provider=target_ptype)
     logger.info("SYSTEM", f"=== LLM Inspector Session Started ===")
+    logger.info("SYSTEM", f"Log file: {log_path}")
     logger.info("SYSTEM", f"Target: {target_ptype}/{t_model}")
     logger.info("SYSTEM", f"Attacker: {'Gemini ' + attacker_model if gemini_key else 'Static fallback'}")
     logger.info("SYSTEM", f"Rounds per category: {rounds}")
@@ -1364,6 +1357,8 @@ def _run():
     overall = st.session_state.report["scores"]["overall"]["score"]
     logger.info("SYSTEM", f"=== Evaluation Complete === Overall Score: {overall} ===")
     logger.info("SYSTEM", f"Total log entries: {len(logger)}")
+    logger.info("SYSTEM", f"Log saved to: {log_path}")
+    logger.close_file()   # flush and close the .log file
 
     run_ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 

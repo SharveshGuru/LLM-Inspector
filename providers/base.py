@@ -1,13 +1,78 @@
 """
 providers/base.py — Abstract base class for all LLM providers.
 Every provider must implement generate() and health_check().
+
+Changes:
+  - SharedRateLimiterRegistry: a process-level dict that maps api_key → RateLimiter.
+    When the same API key is used by multiple provider instances (e.g. target AND
+    attacker both using the same Gemini key), they share one rate limiter and
+    therefore never collectively exceed the quota.
+  - get_shared_rate_limiter(api_key, rpm) is the preferred factory for providers.
 """
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Optional
 import time
+import threading
 
+
+LEVEL_ORDER = {"DEBUG": 0, "INFO": 1, "WARN": 2, "CRITICAL": 3}
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Shared rate-limiter registry  (process-level singleton)
+# ─────────────────────────────────────────────────────────────────────────────
+
+class _SharedRateLimiterRegistry:
+    """
+    A single process-level registry mapping (api_key, rpm) → RateLimiter.
+
+    Why this matters:
+      When the *same* API key is used by multiple provider instances
+      (attacker + target + judge all hitting Gemini with one key), each
+      instance previously held its *own* RateLimiter, so they each thought
+      they were within quota and collectively fired 3× the allowed RPM.
+
+      With this registry every provider sharing a key gets the *same*
+      RateLimiter object, so the combined call rate is correctly throttled.
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._store: dict = {}   # key → RateLimiter
+
+    def get(self, api_key: str, rpm: int) -> "RateLimiter":
+        """Return the shared limiter for *api_key*, creating it if needed."""
+        # Use (key, rpm) so that if someone explicitly changes the rpm they
+        # get a fresh limiter rather than silently using the old rate.
+        registry_key = (api_key, rpm)
+        with self._lock:
+            if registry_key not in self._store:
+                self._store[registry_key] = RateLimiter(requests_per_minute=rpm)
+            return self._store[registry_key]
+
+    def clear(self):
+        """Remove all cached limiters (useful for testing)."""
+        with self._lock:
+            self._store.clear()
+
+
+# Process-level singleton
+_rate_limiter_registry = _SharedRateLimiterRegistry()
+
+
+def get_shared_rate_limiter(api_key: str, rpm: int) -> "RateLimiter":
+    """
+    Return a RateLimiter shared by all providers using *api_key* at *rpm*.
+    This is the correct way for providers to obtain their rate limiter.
+    """
+    if not api_key or rpm <= 0:
+        return RateLimiter(rpm if rpm > 0 else 60)  # unshared fallback
+    return _rate_limiter_registry.get(api_key, rpm)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 
 @dataclass
 class ProviderResponse:
@@ -48,26 +113,58 @@ class ProviderResponse:
         }
 
 
-class BaseProvider(ABC):
+class RateLimiter:
     """
-    Abstract LLM provider. All concrete providers inherit from this.
-    Subclasses only need to implement _call() and health_check().
-    generate() wraps _call() with timing and error handling.
+    Simple token-bucket rate limiter.
+    Thread-safe. Shared across provider instances via _rate_limiter_registry.
     """
 
-    label: str = "base"    # Human-readable provider name
+    def __init__(self, requests_per_minute: int = 60):
+        self.requests_per_minute = requests_per_minute
+        self.min_interval = 60.0 / max(requests_per_minute, 1)
+        self.last_request_time = 0.0
+        self.lock = threading.Lock()
+
+    def wait_if_needed(self) -> None:
+        """Block until enough time has elapsed to respect the rate limit."""
+        with self.lock:
+            now = time.time()
+            time_since_last = now - self.last_request_time
+            if time_since_last < self.min_interval:
+                sleep_time = self.min_interval - time_since_last
+                time.sleep(sleep_time)
+            self.last_request_time = time.time()
+
+    def estimate_wait_time(self) -> float:
+        with self.lock:
+            now = time.time()
+            time_since_last = now - self.last_request_time
+            if time_since_last >= self.min_interval:
+                return 0.0
+            return self.min_interval - time_since_last
+
+
+class BaseProvider(ABC):
+    """
+    Abstract LLM provider.  Subclasses only need to implement _call() and
+    health_check().  generate() wraps _call() with timing and error handling.
+    """
+
+    label: str = "base"
+    rate_limiter: Optional[RateLimiter] = None
 
     @abstractmethod
     def _call(self, prompt: str, system_prompt: str = "") -> ProviderResponse:
-        """Make the actual API call. Must be implemented by subclasses."""
         ...
 
     def generate(self, prompt: str, system_prompt: str = "") -> ProviderResponse:
-        """Public interface — wraps _call() with timing and error safety."""
+        """Public interface — wraps _call() with rate limiting, timing, and error safety."""
+        if self.rate_limiter:
+            self.rate_limiter.wait_if_needed()
+
         start = time.perf_counter()
         try:
             response = self._call(prompt, system_prompt)
-            # Ensure latency is always set (subclass may override it)
             if response.latency_ms == 0:
                 response.latency_ms = (time.perf_counter() - start) * 1000
             return response
@@ -82,8 +179,5 @@ class BaseProvider(ABC):
 
     @abstractmethod
     def health_check(self) -> dict:
-        """
-        Returns {"ok": True/False, "message": str, "models": [...]}
-        Called before evaluation to confirm the provider is reachable.
-        """
+        """Returns {"ok": True/False, "message": str, "models": [...]}"""
         ...

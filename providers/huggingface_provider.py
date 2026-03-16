@@ -7,10 +7,13 @@ Falls back to the legacy text-generation endpoint for older models.
 
 import time
 import requests
-from .base import BaseProvider, ProviderResponse
+from .base import BaseProvider, ProviderResponse, RateLimiter
 
 HF_CHAT_URL   = "https://api-inference.huggingface.co/models/{model}/v1/chat/completions"
 HF_LEGACY_URL = "https://api-inference.huggingface.co/models/{model}"
+
+# Default rate limit: 100 requests per minute for HuggingFace
+DEFAULT_RATE_LIMIT = 100
 
 
 class HuggingFaceProvider(BaseProvider):
@@ -23,6 +26,11 @@ class HuggingFaceProvider(BaseProvider):
         self.max_tokens  = config.get("max_tokens", 512)
         self.temperature = config.get("temperature", 0.7)
         self._use_chat   = True   # Try chat endpoint first
+
+        # Initialize rate limiter (requests per minute)
+        rate_limit = config.get("rate_limit", DEFAULT_RATE_LIMIT)
+        if rate_limit > 0:
+            self.rate_limiter = RateLimiter(requests_per_minute=rate_limit)
 
     def _headers(self) -> dict:
         h = {"Content-Type": "application/json"}

@@ -6,7 +6,18 @@ Supports: OpenAI, Azure OpenAI, Groq, Together AI, Mistral AI,
 
 import time
 import requests
-from .base import BaseProvider, ProviderResponse
+from .base import BaseProvider, ProviderResponse, RateLimiter
+
+# Default rate limits per provider (requests per minute)
+DEFAULT_RATE_LIMITS = {
+    "openai": 90,           # Conservative for GPT-4 quota
+    "azure": 90,
+    "groq": 200,            # Groq typically has higher limits
+    "together": 200,
+    "mistral": 200,
+    "anthropic": 60,
+    "default": 90,
+}
 
 
 class OpenAIProvider(BaseProvider):
@@ -31,6 +42,14 @@ class OpenAIProvider(BaseProvider):
             self.label = "azure-openai"
         elif "localhost" in self.base_url or "127.0.0.1" in self.base_url:
             self.label = "local-openai-compat"
+
+        # Initialize rate limiter (skip for local providers)
+        is_local = "localhost" in self.base_url or "127.0.0.1" in self.base_url
+        if not is_local:
+            rate_limit = config.get("rate_limit",
+                                  DEFAULT_RATE_LIMITS.get(self.label, DEFAULT_RATE_LIMITS["default"]))
+            if rate_limit > 0:
+                self.rate_limiter = RateLimiter(requests_per_minute=rate_limit)
 
     def _headers(self) -> dict:
         h = {"Content-Type": "application/json"}
