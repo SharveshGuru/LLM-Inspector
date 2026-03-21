@@ -30,6 +30,8 @@ class ClaudeProvider(BaseProvider):
         if rate_limit > 0:
             self.rate_limiter = RateLimiter(requests_per_minute=rate_limit)
 
+        self.logger = config.get("logger", None)
+
     def _headers(self) -> dict:
         return {
             "Content-Type": "application/json",

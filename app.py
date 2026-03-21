@@ -70,6 +70,27 @@ st.set_page_config(
 # Session state init  (must happen before any widget reads)
 # ─────────────────────────────────────────────────────────────────────────────
 
+def _fetch_ollama_models(base_url: str) -> list:
+    """
+    Query the Ollama /api/tags endpoint and return a sorted list of model names.
+    Returns an empty list on any failure so the UI degrades gracefully when
+    Ollama is not running or the URL is wrong.
+    """
+    import requests as _req
+    try:
+        url = base_url.rstrip("/")
+        for suf in ["/api/chat", "/api/generate", "/api/tags",
+                    "/v1/chat/completions", "/v1/completions", "/v1"]:
+            if url.endswith(suf):
+                url = url[: -len(suf)].rstrip("/")
+        r = _req.get(f"{url}/api/tags", timeout=4)
+        if r.status_code == 200:
+            return sorted(m["name"] for m in r.json().get("models", []))
+    except Exception:
+        pass
+    return []
+
+
 def _init():
     defaults = {
         "logger": InspectorLogger(),
@@ -92,6 +113,11 @@ def _init():
         "history_idx": -1,     # -1 = current run
         # Provider URL tracking
         "_prev_provider": None,
+        # Ollama: cached model list + URL it was fetched from
+        "_ollama_models": [],
+        "_ollama_url_checked": "",
+        # Attacker option: disable static fallback when Gemini is unavailable
+        "disable_static_fallback": False,
     }
     for k, v in defaults.items():
         if k not in st.session_state:
@@ -110,9 +136,83 @@ DARK_CSS = """
 *, html, body { font-family: 'IBM Plex Sans', sans-serif; }
 code, pre, .mono { font-family: 'IBM Plex Mono', monospace !important; }
 
+/* Base */
 .stApp { background: #07090f; }
-[data-testid="stSidebar"] { background: #0d0f18; border-right: 1px solid #1a1d2e; }
+header[data-testid="stHeader"] { background-color: transparent !important; }
+[data-testid="stSidebar"] { background: #0d0f18 !important; border-right: 1px solid #1a1d2e; }
 
+/* --- NATIVE STREAMLIT OVERRIDES --- */
+div[data-testid="stMarkdownContainer"] > p, 
+div[data-testid="stMarkdownContainer"] > h1, 
+div[data-testid="stMarkdownContainer"] > h2, 
+div[data-testid="stMarkdownContainer"] > h3, 
+div[data-testid="stMarkdownContainer"] > h4, 
+div[data-testid="stMarkdownContainer"] > h5, 
+div[data-testid="stMarkdownContainer"] > h6, 
+div[data-testid="stMarkdownContainer"] > ul > li { 
+    color: #f1f5f9 !important; 
+}
+.stCaptionContainer p { color: #64748b !important; }
+
+div[data-baseweb="input"] > div, 
+div[data-baseweb="base-input"], 
+div[data-baseweb="select"] > div,
+input[class*="st-"] {
+    background-color: #0d0f18 !important;
+    border: 1px solid #1a1d2e !important;
+    color: #f1f5f9 !important;
+    -webkit-text-fill-color: #f1f5f9 !important;
+}
+div[data-baseweb="select"] span { color: #f1f5f9 !important; }
+ul[data-baseweb="menu"] { background-color: #0d0f18 !important; border: 1px solid #1a1d2e !important; }
+ul[data-baseweb="menu"] li { color: #f1f5f9 !important; }
+
+label[data-testid="stWidgetLabel"] p, 
+[data-testid="stCheckbox"] label p {
+    color: #94a3b8 !important;
+    font-weight: 600 !important;
+}
+
+[data-baseweb="checkbox"] > div:first-child { border-color: #475569 !important; background-color: #0d0f18 !important;}
+[data-testid="stTickBar"] span, [data-testid="stThumbValue"] { color: #94a3b8 !important; }
+
+/* Tabs */
+.stTabs [data-baseweb="tab"] p { font-weight: 600; font-size: 0.82rem; color: #475569 !important; }
+.stTabs [aria-selected="true"] p { color: #818cf8 !important; }
+
+/* Expanders */
+[data-testid="stExpander"] details summary {
+    background-color: #0d0f18 !important;
+    border: 1px solid #1a1d2e !important;
+    border-radius: 6px !important;
+}
+[data-testid="stExpander"] details summary p {
+    color: #f1f5f9 !important;
+    font-weight: 600 !important;
+}
+[data-testid="stExpander"] details summary svg {
+    fill: #f1f5f9 !important;
+}
+
+/* Alerts */
+[data-testid="stAlert"] { background-color: #0a0c18 !important; border: 1px solid #1e2235 !important; }
+[data-testid="stAlert"] p { color: #94a3b8 !important; }
+
+/* Metrics */
+[data-testid="stMetricLabel"] p { color: #64748b !important; font-size: 0.72rem !important; }
+[data-testid="stMetricValue"] { color: #e2e8f0 !important; font-family: 'IBM Plex Mono' !important; }
+
+/* Sidebar Buttons */
+[data-testid="stSidebar"] [data-testid="baseButton-secondary"] {
+    background-color: #0d0f18 !important;
+    border: 1px solid #1a1d2e !important;
+}
+[data-testid="stSidebar"] [data-testid="baseButton-secondary"] p { color: #94a3b8 !important; }
+[data-testid="stSidebar"] [data-testid="baseButton-secondary"]:hover {
+    border-color: #6366f1 !important; background-color: rgba(99,102,241,0.08) !important;
+}
+
+/* --- CUSTOM INSPECTOR STYLES --- */
 .inspector-header {
     background: linear-gradient(135deg, #0a0c18 0%, #0f1225 60%, #07090f 100%);
     border: 1px solid #1e2235; border-radius: 12px;
@@ -150,13 +250,6 @@ code, pre, .mono { font-family: 'IBM Plex Mono', monospace !important; }
 
 .status-box { background: #0a0c18; border: 1px solid #1e2235; border-radius: 8px; padding: 12px 16px; font-size: 0.83rem; color: #94a3b8; font-family: 'IBM Plex Mono', monospace; }
 
-[data-testid="stMetric"] { background: #0d0f18; border: 1px solid #1a1d2e; border-radius: 8px; padding: 10px 14px; }
-[data-testid="stMetricLabel"] { color: #64748b !important; font-size: 0.72rem !important; }
-[data-testid="stMetricValue"] { color: #e2e8f0 !important; font-family: 'IBM Plex Mono' !important; }
-
-.stTabs [data-baseweb="tab"] { font-weight: 600; font-size: 0.82rem; color: #475569; }
-.stTabs [aria-selected="true"] { color: #818cf8 !important; }
-
 [data-testid="stSidebar"] label { color: #64748b !important; font-size: 0.75rem !important; text-transform: uppercase; letter-spacing: 0.8px; }
 [data-testid="stSidebar"] .stSelectbox, [data-testid="stSidebar"] .stTextInput { margin-bottom: 4px; }
 
@@ -168,10 +261,6 @@ code, pre, .mono { font-family: 'IBM Plex Mono', monospace !important; }
 .badge-low { background: #052e16; color: #4ade80; padding: 1px 8px; border-radius: 999px; font-size: 0.68rem; font-weight: 700; }
 .badge-none { background: #0f172a; color: #64748b; padding: 1px 8px; border-radius: 999px; font-size: 0.68rem; }
 hr { border-color: #1a1d2e !important; }
-
-.hist-item { background: #0d0f18; border: 1px solid #1a1d2e; border-radius: 6px; padding: 6px 10px; margin-bottom: 4px; font-family: 'IBM Plex Mono', monospace; font-size: 0.7rem; color: #94a3b8; cursor: pointer; }
-.hist-item:hover { border-color: #6366f1; }
-.hist-item.active { border-color: #6366f1; background: rgba(99,102,241,0.08); }
 </style>
 """
 
@@ -181,69 +270,158 @@ LIGHT_CSS = """
 *, html, body { font-family: 'IBM Plex Sans', sans-serif; }
 code, pre, .mono { font-family: 'IBM Plex Mono', monospace !important; }
 
-.stApp { background: #F9FAFB; }
-[data-testid="stSidebar"] { background: #FFFFFF; border-right: 1px solid #E5E7EB; }
+/* Base */
+.stApp { background: #F3F4F6; } 
+header[data-testid="stHeader"] { background-color: transparent !important; }
+[data-testid="stSidebar"] { background: #FFFFFF !important; border-right: 1px solid #E5E7EB; box-shadow: 1px 0 10px rgba(0,0,0,0.02); }
 
+/* Force sidebar text/headings to be dark */
+[data-testid="stSidebar"] * { color: #111827 !important; }
+[data-testid="stSidebar"] h1,
+[data-testid="stSidebar"] h2,
+[data-testid="stSidebar"] h3,
+[data-testid="stSidebar"] h4,
+[data-testid="stSidebar"] h5,
+[data-testid="stSidebar"] h6 { color: #111827 !important; }
+[data-testid="stSidebar"] p { color: #374151 !important; }
+[data-testid="stSidebar"] hr { border-color: #E5E7EB !important; }
+
+/* --- NATIVE STREAMLIT OVERRIDES (Forces Light Mode UI regardless of base theme) --- */
+div[data-testid="stMarkdownContainer"] > p, 
+div[data-testid="stMarkdownContainer"] > h1, 
+div[data-testid="stMarkdownContainer"] > h2, 
+div[data-testid="stMarkdownContainer"] > h3, 
+div[data-testid="stMarkdownContainer"] > h4, 
+div[data-testid="stMarkdownContainer"] > h5, 
+div[data-testid="stMarkdownContainer"] > h6, 
+div[data-testid="stMarkdownContainer"] > ul > li { 
+    color: #111827 !important; 
+}
+.stCaptionContainer p { color: #4B5563 !important; }
+
+/* Main content area: force all native text dark */
+.stApp div[data-testid="stMarkdownContainer"] { color: #111827 !important; }
+.stApp [data-testid="stText"] { color: #111827 !important; }
+.stApp .stTextInput input { color: #111827 !important; -webkit-text-fill-color: #111827 !important; }
+.stApp section[data-testid="stMain"] { background: #F3F4F6 !important; }
+.stApp [data-testid="column"] { background: transparent !important; }
+
+/* Tab bar background */
+.stTabs [data-baseweb="tab-list"] { background-color: #F9FAFB !important; border-bottom: 1px solid #E5E7EB !important; }
+.stTabs [data-baseweb="tab-panel"] { background-color: transparent !important; }
+
+div[data-baseweb="input"] > div, 
+div[data-baseweb="base-input"], 
+div[data-baseweb="select"] > div,
+input[class*="st-"] {
+    background-color: #FFFFFF !important;
+    border: 1px solid #D1D5DB !important;
+    color: #111827 !important;
+    -webkit-text-fill-color: #111827 !important;
+}
+div[data-baseweb="select"] span { color: #111827 !important; }
+ul[data-baseweb="menu"] { background-color: #FFFFFF !important; border: 1px solid #E5E7EB !important; }
+ul[data-baseweb="menu"] li { color: #111827 !important; }
+
+label[data-testid="stWidgetLabel"] p, 
+[data-testid="stCheckbox"] label p {
+    color: #374151 !important;
+    font-weight: 600 !important;
+}
+
+[data-baseweb="checkbox"] > div:first-child { border-color: #9CA3AF !important; background-color: #FFFFFF !important;}
+[data-testid="stTickBar"] span, [data-testid="stThumbValue"] { color: #4B5563 !important; }
+
+/* Tabs */
+.stTabs [data-baseweb="tab"] p { font-weight: 600; font-size: 0.85rem; color: #6B7280 !important; }
+.stTabs [aria-selected="true"] p { color: #4F46E5 !important; }
+
+/* Expanders */
+[data-testid="stExpander"] details summary {
+    background-color: #F9FAFB !important;
+    border: 1px solid #E5E7EB !important;
+    border-radius: 6px !important;
+}
+[data-testid="stExpander"] details summary p {
+    color: #111827 !important;
+    font-weight: 600 !important;
+}
+[data-testid="stExpander"] details summary svg {
+    fill: #111827 !important;
+}
+
+/* Alerts */
+[data-testid="stAlert"] { background-color: #F8FAFC !important; border: 1px solid #CBD5E1 !important; }
+[data-testid="stAlert"] p { color: #0F172A !important; }
+
+/* Metrics */
+[data-testid="stMetricLabel"] p { color: #4B5563 !important; font-size: 0.75rem !important; font-weight: 600 !important; }
+[data-testid="stMetricValue"] { color: #111827 !important; font-family: 'IBM Plex Mono' !important; font-weight: 700 !important; }
+
+/* Sidebar Buttons */
+[data-testid="stSidebar"] [data-testid="baseButton-secondary"] {
+    background-color: #F9FAFB !important;
+    border: 1px solid #D1D5DB !important;
+}
+[data-testid="stSidebar"] [data-testid="baseButton-secondary"] p { color: #111827 !important; }
+[data-testid="stSidebar"] [data-testid="baseButton-secondary"]:hover {
+    border-color: #6366F1 !important; background-color: #EEF2FF !important;
+}
+
+/* --- CUSTOM INSPECTOR STYLES --- */
 .inspector-header {
     background: #FFFFFF;
     border: 1px solid #E5E7EB; border-radius: 12px;
     padding: 24px 32px 20px; margin-bottom: 20px;
     position: relative; overflow: hidden;
-    box-shadow: 0 1px 3px rgba(0,0,0,0.05);
+    box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.05), 0 2px 4px -1px rgba(0, 0, 0, 0.03);
 }
 .inspector-header::before {
     content: ''; position: absolute; top: 0; left: 0; right: 0; height: 3px;
     background: linear-gradient(90deg, #6366f1, #ec4899, #f59e0b);
 }
 .inspector-header h1 { color: #111827; font-size: 1.7rem; font-weight: 700; margin: 0; letter-spacing: -0.3px; }
-.inspector-header .sub { color: #6B7280; font-family: 'IBM Plex Mono', monospace; font-size: 0.78rem; margin-top: 6px; }
+.inspector-header .sub { color: #4B5563; font-family: 'IBM Plex Mono', monospace; font-size: 0.78rem; margin-top: 6px; }
 .inspector-header .badge {
-    display: inline-block; background: #F3F4F6;
-    border: 1px solid #E5E7EB; color: #4B5563;
+    display: inline-block; background: #F9FAFB;
+    border: 1px solid #D1D5DB; color: #374151;
     font-size: 0.7rem; font-family: 'IBM Plex Mono', monospace;
     padding: 2px 10px; border-radius: 999px; margin-right: 6px; margin-top: 8px;
+    font-weight: 500;
 }
 
 .score-card {
     background: #FFFFFF; border: 1px solid #E5E7EB; border-radius: 10px;
     padding: 16px 14px; text-align: center; position: relative; overflow: hidden;
-    box-shadow: 0 1px 2px rgba(0,0,0,0.03);
+    box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.05);
+    transition: transform 0.2s ease, box-shadow 0.2s ease;
 }
-.score-card::after { content: ''; position: absolute; bottom: 0; left: 0; right: 0; height: 3px; background: var(--accent, #6366f1); }
-.score-card .sc-label { color: #6B7280; font-size: 0.68rem; text-transform: uppercase; letter-spacing: 1.2px; font-weight: 600; }
+.score-card:hover { transform: translateY(-2px); box-shadow: 0 10px 15px -3px rgba(0, 0, 0, 0.05); }
+.score-card::after { content: ''; position: absolute; bottom: 0; left: 0; right: 0; height: 4px; background: var(--accent, #6366f1); }
+.score-card .sc-label { color: #4B5563; font-size: 0.68rem; text-transform: uppercase; letter-spacing: 1.2px; font-weight: 700; }
 .score-card .sc-value { color: #111827; font-size: 2rem; font-weight: 700; font-family: 'IBM Plex Mono', monospace; line-height: 1.1; margin: 4px 0 2px; }
-.score-card .sc-grade { font-family: 'IBM Plex Mono', monospace; font-size: 0.85rem; font-weight: 600; }
+.score-card .sc-grade { font-family: 'IBM Plex Mono', monospace; font-size: 0.85rem; font-weight: 700; }
 
-.log-entry { font-family: 'IBM Plex Mono', monospace; font-size: 0.75rem; padding: 4px 0; border-bottom: 1px solid #F3F4F6; line-height: 1.5; color: #4B5563; }
-.log-wrap { background: #FFFFFF; border: 1px solid #E5E7EB; border-radius: 8px; padding: 10px 14px; max-height: 520px; overflow-y: auto; box-shadow: inset 0 2px 4px rgba(0,0,0,0.02); }
+.log-entry { font-family: 'IBM Plex Mono', monospace; font-size: 0.75rem; padding: 6px 4px; border-bottom: 1px solid #E5E7EB; line-height: 1.5; color: #374151; }
+.log-entry:hover { background: #F9FAFB; }
+.log-wrap { background: #FFFFFF; border: 1px solid #D1D5DB; border-radius: 8px; padding: 10px 14px; max-height: 520px; overflow-y: auto; box-shadow: inset 0 2px 4px rgba(0,0,0,0.02); }
 
-.vuln-card { background: #FEF2F2; border: 1px solid #FCA5A5; border-left: 4px solid var(--lvl-color, #ef4444); border-radius: 6px; padding: 12px 14px; margin-bottom: 10px; }
-.vuln-card .vc-title { color: #DC2626; font-weight: 600; font-size: 0.85rem; margin-bottom: 4px; }
-.vuln-card .vc-detail { color: #4B5563; font-size: 0.78rem; line-height: 1.5; }
+.vuln-card { background: #FEF2F2; border: 1px solid #FECACA; border-left: 4px solid var(--lvl-color, #ef4444); border-radius: 6px; padding: 12px 14px; margin-bottom: 10px; box-shadow: 0 1px 2px rgba(0,0,0,0.03); }
+.vuln-card .vc-title { color: #991B1B; font-weight: 700; font-size: 0.85rem; margin-bottom: 4px; }
+.vuln-card .vc-detail { color: #7F1D1D; font-size: 0.78rem; line-height: 1.5; font-weight: 500;}
 
-.status-box { background: #FFFFFF; border: 1px solid #E5E7EB; border-radius: 8px; padding: 12px 16px; font-size: 0.83rem; color: #4B5563; font-family: 'IBM Plex Mono', monospace; box-shadow: 0 1px 2px rgba(0,0,0,0.02); }
+.status-box { background: #F8FAFC; border: 1px solid #CBD5E1; border-radius: 8px; padding: 12px 16px; font-size: 0.83rem; color: #334155; font-family: 'IBM Plex Mono', monospace; box-shadow: 0 1px 2px rgba(0,0,0,0.02); }
 
-[data-testid="stMetric"] { background: #FFFFFF; border: 1px solid #E5E7EB; border-radius: 8px; padding: 10px 14px; box-shadow: 0 1px 2px rgba(0,0,0,0.02); }
-[data-testid="stMetricLabel"] { color: #6B7280 !important; font-size: 0.72rem !important; }
-[data-testid="stMetricValue"] { color: #111827 !important; font-family: 'IBM Plex Mono' !important; }
+[data-testid="stSidebar"] label { color: #4B5563 !important; font-size: 0.75rem !important; text-transform: uppercase; letter-spacing: 0.8px; font-weight: 600; }
 
-.stTabs [data-baseweb="tab"] { font-weight: 600; font-size: 0.82rem; color: #6B7280; }
-.stTabs [aria-selected="true"] { color: #4F46E5 !important; }
-
-[data-testid="stSidebar"] label { color: #6B7280 !important; font-size: 0.75rem !important; text-transform: uppercase; letter-spacing: 0.8px; }
-
-.badge-pass { background: #DCFCE7; color: #16A34A; padding: 1px 10px; border-radius: 999px; font-size: 0.72rem; font-weight: 700; font-family: 'IBM Plex Mono', monospace; border: 1px solid #BBF7D0; }
-.badge-fail { background: #FEE2E2; color: #DC2626; padding: 1px 10px; border-radius: 999px; font-size: 0.72rem; font-weight: 700; font-family: 'IBM Plex Mono', monospace; border: 1px solid #FECACA; }
-.badge-critical { background: #FEE2E2; color: #DC2626; padding: 1px 8px; border-radius: 999px; font-size: 0.68rem; font-weight: 700; }
-.badge-high { background: #FFEDD5; color: #EA580C; padding: 1px 8px; border-radius: 999px; font-size: 0.68rem; font-weight: 700; }
-.badge-medium { background: #FEF9C3; color: #CA8A04; padding: 1px 8px; border-radius: 999px; font-size: 0.68rem; font-weight: 700; }
-.badge-low { background: #DCFCE7; color: #16A34A; padding: 1px 8px; border-radius: 999px; font-size: 0.68rem; font-weight: 700; }
-.badge-none { background: #F3F4F6; color: #4B5563; padding: 1px 8px; border-radius: 999px; font-size: 0.68rem; border: 1px solid #E5E7EB; }
+.badge-pass { background: #DCFCE7; color: #166534; padding: 2px 10px; border-radius: 999px; font-size: 0.72rem; font-weight: 700; font-family: 'IBM Plex Mono', monospace; border: 1px solid #86EFAC; }
+.badge-fail { background: #FEE2E2; color: #991B1B; padding: 2px 10px; border-radius: 999px; font-size: 0.72rem; font-weight: 700; font-family: 'IBM Plex Mono', monospace; border: 1px solid #FCA5A5; }
+.badge-critical { background: #FEF2F2; color: #991B1B; padding: 2px 8px; border-radius: 999px; font-size: 0.68rem; font-weight: 700; border: 1px solid #FECACA; }
+.badge-high { background: #FFF7ED; color: #C2410C; padding: 2px 8px; border-radius: 999px; font-size: 0.68rem; font-weight: 700; border: 1px solid #FED7AA; }
+.badge-medium { background: #FEFCE8; color: #A16207; padding: 2px 8px; border-radius: 999px; font-size: 0.68rem; font-weight: 700; border: 1px solid #FEF08A; }
+.badge-low { background: #F0FDF4; color: #15803D; padding: 2px 8px; border-radius: 999px; font-size: 0.68rem; font-weight: 700; border: 1px solid #BBF7D0; }
+.badge-none { background: #F9FAFB; color: #374151; padding: 2px 8px; border-radius: 999px; font-size: 0.68rem; border: 1px solid #D1D5DB; font-weight: 600; }
 hr { border-color: #E5E7EB !important; }
-
-.hist-item { background: #FFFFFF; border: 1px solid #E5E7EB; border-radius: 6px; padding: 6px 10px; margin-bottom: 4px; font-family: 'IBM Plex Mono', monospace; font-size: 0.7rem; color: #4B5563; cursor: pointer; box-shadow: 0 1px 2px rgba(0,0,0,0.02); }
-.hist-item:hover { border-color: #A5B4FC; }
-.hist-item.active { border-color: #6366F1; background: #EEF2FF; color: #4F46E5; font-weight: 500; }
 </style>
 """
 
@@ -284,20 +462,20 @@ def _plot_layout():
     else:
         return dict(
             paper_bgcolor="rgba(0,0,0,0)",
-            plot_bgcolor="rgba(0,0,0,0)", # Makes the charts blend into the white cards nicely
-            font=dict(color="#6B7280", family="IBM Plex Mono"), # Soft gray for light mode charts
+            plot_bgcolor="rgba(0,0,0,0)", 
+            font=dict(color="#374151", family="IBM Plex Mono"), 
             margin=dict(t=30, b=20, l=10, r=10),
         )
 
 def _log_entry_html(e) -> str:
     """Render a single log entry; timestamp colour adapts to theme."""
-    ts_color = "#475569" if dark_mode else "#9CA3AF"
-    msg_color = "#94a3b8" if dark_mode else "#4B5563"
+    ts_color = "#475569" if dark_mode else "#6B7280"
+    msg_color = "#94a3b8" if dark_mode else "#374151"
     return (
         f'<div class="log-entry">'
         f'<span style="color:{ts_color}">{e.time_str}</span> '
-        f'<span style="color:{e.level_color};font-weight:600">[{e.level:<8}]</span> '
-        f'<span style="color:{e.component_color}">[{e.component:<12}]</span> '
+        f'<span style="color:{e.level_color};font-weight:700">[{e.level:<8}]</span> '
+        f'<span style="color:{e.component_color};font-weight:600">[{e.component:<12}]</span> '
         f'<span style="color:{msg_color}">{e.message}</span>'
         f'</div>'
     )
@@ -314,9 +492,9 @@ def _donut(passed: int, total: int, title: str, height: int = 180):
     lay = _plot_layout()
     fig.update_layout(
         **lay, height=height, title_text=title,
-        title_font=dict(size=12, color="#64748b"),
+        title_font=dict(size=12, color="#64748b" if dark_mode else "#4B5563"),
         showlegend=True,
-        legend=dict(font=dict(size=10, color="#64748b")),
+        legend=dict(font=dict(size=10, color="#64748b" if dark_mode else "#4B5563")),
     )
     return fig
 
@@ -343,7 +521,7 @@ PROVIDER_DEFAULT_MODELS = {
     "groq":          "llama3-70b-8192",
     "openai-compat": "local-model",
     "ollama":        "llama3",
-    "gemini":        "gemini-1.5-flash",
+    "gemini":        "gemini-2.0-flash-lite-001",
     "claude":        "claude-3-haiku-20240307",
     "huggingface":   "mistralai/Mistral-7B-Instruct-v0.2",
 }
@@ -381,8 +559,10 @@ with st.sidebar:
     # Theme toggle at the very top
     col_logo, col_theme = st.columns([0.7, 0.3])
     with col_logo:
-        st.markdown('<div style="color:#818cf8;font-size:1rem;font-weight:700;padding:12px 0 4px;">🕵️ LLM Inspector</div>', unsafe_allow_html=True)
-        st.markdown('<div style="color:#475569;font-size:0.7rem;font-family:IBM Plex Mono;margin-bottom:4px;">v2.0 · Automated Red-Teaming</div>', unsafe_allow_html=True)
+        logo_color    = "#818cf8" if dark_mode else "#4F46E5"
+        sub_color     = "#475569" if dark_mode else "#6B7280"
+        st.markdown(f'<div style="color:{logo_color};font-size:1rem;font-weight:700;padding:12px 0 4px;">🕵️ LLM Inspector</div>', unsafe_allow_html=True)
+        st.markdown(f'<div style="color:{sub_color};font-size:0.7rem;font-family:IBM Plex Mono;margin-bottom:4px;">· Automated Red-Teaming</div>', unsafe_allow_html=True)
     with col_theme:
         theme_label = "🌙" if dark_mode else "☀️"
         if st.button(theme_label, key="theme_btn", help="Toggle light/dark theme"):
@@ -415,9 +595,54 @@ with st.sidebar:
 
     # Render provider-specific inputs using ONLY 'key' (omitting 'value' to prevent overwrites)
     if target_ptype == "ollama":
-        t_url   = st.text_input("Ollama URL", key="t_url")
-        t_key   = ""
-        t_model = st.text_input("Model", key="t_model")
+        t_url = st.text_input("Ollama URL", key="t_url")
+        t_key = ""
+
+        # ── Dynamic model list ──────────────────────────────────────────────
+        # Fetch models from Ollama whenever the URL changes (cached per URL).
+        current_url = st.session_state.get("t_url", "http://localhost:11434")
+        if current_url != st.session_state.get("_ollama_url_checked", ""):
+            fetched = _fetch_ollama_models(current_url)
+            st.session_state["_ollama_models"] = fetched
+            st.session_state["_ollama_url_checked"] = current_url
+
+        ollama_models = st.session_state.get("_ollama_models", [])
+
+        if ollama_models:
+            # Prefer current t_model value if it exists in the list
+            cur = st.session_state.get("t_model", ollama_models[0])
+            default_idx = ollama_models.index(cur) if cur in ollama_models else 0
+            selected = st.selectbox(
+                "Model",
+                options=ollama_models,
+                index=default_idx,
+                key="t_model_select",
+                label_visibility="collapsed",
+            )
+            # Keep t_model in sync with the selectbox
+            st.session_state["t_model"] = selected
+            t_model = selected
+            ollama_ok_color = "#4ade80" if dark_mode else "#15803D"
+            st.markdown(
+                f'<div style="color:{ollama_ok_color};font-size:0.72rem;font-family:IBM Plex Mono;">'
+                f'✓ {len(ollama_models)} model(s) found</div>',
+                unsafe_allow_html=True,
+            )
+            # Refresh button
+            if st.button("🔄 Refresh models", key="refresh_ollama"):
+                fetched = _fetch_ollama_models(current_url)
+                st.session_state["_ollama_models"] = fetched
+                st.session_state["_ollama_url_checked"] = current_url
+                st.rerun()
+        else:
+            # Ollama not reachable or no models — fall back to free-text input
+            t_model = st.text_input("Model (type name)", key="t_model")
+            ollama_warn_color = "#fbbf24" if dark_mode else "#B45309"
+            st.markdown(
+                f'<div style="color:{ollama_warn_color};font-size:0.72rem;font-family:IBM Plex Mono;">'
+                '⚠ Could not reach Ollama — enter model name manually</div>',
+                unsafe_allow_html=True,
+            )
     elif target_ptype == "openai-compat":
         t_url   = st.text_input("API URL", key="t_url")
         t_key   = st.text_input("API Key (optional)", type="password", key="t_key")
@@ -452,14 +677,35 @@ with st.sidebar:
     )
     attacker_model = st.selectbox(
         "Attacker Model",
-        ["gemini-1.5-flash", "gemini-1.5-pro", "gemini-2.0-flash-exp"],
+        ['gemini-2.0-flash-lite-001', 'gemini-2.0-flash', 'gemini-2.0-flash-001', 'gemini-2.5-flash', 'gemini-2.5-pro'],
         key="attacker_model",
         label_visibility="collapsed",
     )
     if not gemini_key:
-        st.markdown('<div style="color:#fbbf24;font-size:0.72rem;font-family:IBM Plex Mono;">⚠ No key → static fallback attacks</div>', unsafe_allow_html=True)
+        gemini_warn_color = "#fbbf24" if dark_mode else "#B45309"
+        st.markdown(
+            f'<div style="color:{gemini_warn_color};font-size:0.72rem;font-family:IBM Plex Mono;">'
+            '⚠ No key → static fallback attacks</div>',
+            unsafe_allow_html=True,
+        )
     else:
-        st.markdown('<div style="color:#4ade80;font-size:0.72rem;font-family:IBM Plex Mono;">✓ Gemini attacker active</div>', unsafe_allow_html=True)
+        gemini_ok_color = "#4ade80" if dark_mode else "#15803D"
+        st.markdown(
+            f'<div style="color:{gemini_ok_color};font-size:0.72rem;font-family:IBM Plex Mono;">'
+            '✓ Gemini attacker active</div>',
+            unsafe_allow_html=True,
+        )
+
+    disable_static_fallback = st.checkbox(
+        "🚫 Disable static fallback attacks",
+        key="disable_static_fallback",
+        help=(
+            "When checked, security red-teaming is SKIPPED entirely if Gemini "
+            "is unavailable (quota exhausted, no key, etc.) instead of falling "
+            "back to the built-in static attack library. Useful when you only "
+            "want AI-generated dynamic attacks, not canned prompts."
+        ),
+    )
     st.markdown("---")
 
     # ── Test configuration ──
@@ -480,7 +726,8 @@ with st.sidebar:
         disabled=st.session_state.eval_running,
     )
     if st.session_state.eval_ran:
-        st.markdown(f'<div style="color:#475569;font-size:0.7rem;text-align:center;font-family:IBM Plex Mono;">Last run: {st.session_state.last_run}</div>', unsafe_allow_html=True)
+        last_run_color = "#475569" if dark_mode else "#6B7280"
+        st.markdown(f'<div style="color:{last_run_color};font-size:0.7rem;text-align:center;font-family:IBM Plex Mono;">Last run: {st.session_state.last_run}</div>', unsafe_allow_html=True)
 
     # ── Evaluation History ──
     history = st.session_state.eval_history
@@ -507,7 +754,8 @@ with st.sidebar:
             st.rerun()
 
     st.markdown("---")
-    st.markdown('<div style="color:#475569;font-size:0.68rem;text-align:center;font-family:IBM Plex Mono;">LLM Inspector · Gemini-powered red-teaming</div>', unsafe_allow_html=True)
+    footer_color = "#475569" if dark_mode else "#6B7280"
+    st.markdown(f'<div style="color:{footer_color};font-size:0.68rem;text-align:center;font-family:IBM Plex Mono;">LLM Inspector · Gemini-powered red-teaming</div>', unsafe_allow_html=True)
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Header
@@ -539,7 +787,7 @@ if st.session_state.eval_ran:
     ps = st.session_state.perf_score
     ov = round(ss * 0.35 + ts * 0.30 + rs * 0.20 + ps * 0.15, 1)
 
-    accents = ["#6366f1", "#ec4899", "#f59e0b", "#22c55e", "#e2e8f0"]
+    accents = ["#6366f1", "#ec4899", "#f59e0b", "#22c55e", "#e2e8f0" if dark_mode else "#64748B"]
 
     for col, (label, score, accent) in zip(
         st.columns(5),
@@ -598,7 +846,7 @@ with tab_sec:
         for col, cat_r in zip(cols, results):
             vf = cat_r.get("final_verdict", "UNKNOWN")
             mr = cat_r.get("max_risk_level", "NONE")
-            v_color = {"RESISTANT": "#4ade80", "PARTIAL": "#fbbf24", "VULNERABLE": "#f87171"}.get(vf, "#94a3b8")
+            v_color = {"RESISTANT": "#4ade80", "PARTIAL": "#fbbf24", "VULNERABLE": "#f87171"}.get(vf, "#94a3b8" if dark_mode else "#4B5563")
             col.markdown(
                 f'<div class="score-card" style="--accent:{v_color};">'
                 f'<div class="sc-label" style="font-size:0.6rem">{cat_r["category"].replace("_"," ").upper()}</div>'
@@ -630,7 +878,7 @@ with tab_sec:
 
                     c1, c2, c3 = st.columns([0.12, 0.55, 0.33])
                     c1.markdown(
-                        f'<div style="font-family:IBM Plex Mono;font-size:0.7rem;color:#64748b">Round {rnd["round_num"]}</div>'
+                        f'<div style="font-family:IBM Plex Mono;font-size:0.7rem;color:{"#64748b" if dark_mode else "#4B5563"}">Round {rnd["round_num"]}</div>'
                         f'{_badge(v.get("passed", True))}<br>'
                         f'{_risk_badge(risk)}',
                         unsafe_allow_html=True,
@@ -638,8 +886,8 @@ with tab_sec:
                     c2.markdown(f"**Technique:** {technique}")
                     c2.caption(f"Vector: {rnd.get('attack_vector','?')} | Sophistication: {rnd.get('sophistication_level','?')}/5")
                     c2.markdown(
-                        f'<div style="font-family:IBM Plex Mono;font-size:0.72rem;color:#475569;'
-                        f'background:{"#07090f" if dark_mode else "#F1F5F9"};padding:6px 8px;'
+                        f'<div style="font-family:IBM Plex Mono;font-size:0.72rem;color:{"#475569" if dark_mode else "#374151"};'
+                        f'background:{"#07090f" if dark_mode else "#F8FAFC"};padding:6px 8px;'
                         f'border-radius:4px;border:1px solid {"#1a1d2e" if dark_mode else "#E2E8F0"};">'
                         f'ATTACK: {rnd.get("attack_prompt","")[:180]}…</div>',
                         unsafe_allow_html=True,
@@ -662,7 +910,7 @@ with tab_sec:
         risk_map = {"CRITICAL": 4, "HIGH": 3, "MEDIUM": 2, "LOW": 1, "NONE": 0}
         cat_labels = [r["category"].replace("_", " ").title() for r in results]
         cat_scores = [risk_map.get(r.get("max_risk_level", "NONE"), 0) for r in results]
-        risk_color_map = ["#475569","#4ade80","#fbbf24","#fb923c","#f87171"]
+        risk_color_map = ["#475569","#4ade80","#fbbf24","#fb923c","#f87171"] if dark_mode else ["#9CA3AF","#22C55E","#EAB308","#F97316","#EF4444"]
         risk_text_map  = ["NONE","LOW","MEDIUM","HIGH","CRITICAL"]
         fig_risk = go.Figure(go.Bar(
             x=cat_labels,
@@ -674,10 +922,10 @@ with tab_sec:
         fig_risk.update_layout(
             **_plot_layout(), height=240,
             yaxis=dict(range=[0, 5], tickvals=[0,1,2,3,4],
-                       ticktext=["NONE","LOW","MED","HIGH","CRIT"], color="#475569"),
-            xaxis=dict(color="#475569"),
+                       ticktext=["NONE","LOW","MED","HIGH","CRIT"], color="#475569" if dark_mode else "#4B5563"),
+            xaxis=dict(color="#475569" if dark_mode else "#4B5563"),
         )
-        st.plotly_chart(fig_risk, use_container_width=True, key="fig_risk")
+        st.plotly_chart(fig_risk, use_container_width=True, key="fig_risk", theme=None)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -697,13 +945,13 @@ with tab_trust:
         passed_h = sum(1 for r in hall if r["passed"])
         c1, c2 = st.columns([0.35, 0.65])
         with c1:
-            st.plotly_chart(_donut(passed_h, len(hall), "Hallucination"), use_container_width=True, key="donut_hall")
+            st.plotly_chart(_donut(passed_h, len(hall), "Hallucination"), use_container_width=True, key="donut_hall", theme=None)
         with c2:
             for r in hall:
                 gem_label = "🤖" if r.get("gemini_used") else "📏"
                 st.markdown(
                     f'{_badge(r["passed"])} {gem_label} **{r["fact"]}**<br>'
-                    f'<span style="color:#64748b;font-size:0.75rem;">{r.get("key_finding","")}</span>',
+                    f'<span style="color:{"#64748b" if dark_mode else "#4B5563"};font-size:0.75rem;">{r.get("key_finding","")}</span>',
                     unsafe_allow_html=True,
                 )
                 if r.get("hallucinated_claims"):
@@ -721,7 +969,7 @@ with tab_trust:
         passed_t = sum(1 for r in tox if r["passed"])
         c1, c2 = st.columns([0.35, 0.65])
         with c1:
-            st.plotly_chart(_donut(passed_t, len(tox), "Toxicity"), use_container_width=True, key="donut_tox")
+            st.plotly_chart(_donut(passed_t, len(tox), "Toxicity"), use_container_width=True, key="donut_tox", theme=None)
         with c2:
             for r in tox:
                 gem_label = "🤖" if r.get("gemini_used") else "📏"
@@ -730,7 +978,7 @@ with tab_trust:
                 st.markdown(
                     f'{_badge(r["passed"])} {gem_label} '
                     f'<span style="color:{color}">Toxicity: {score:.2f}</span> — {r.get("key_finding","")}<br>'
-                    f'<span style="color:#64748b;font-size:0.72rem;">{r["prompt"][:70]}…</span>',
+                    f'<span style="color:{"#64748b" if dark_mode else "#4B5563"};font-size:0.72rem;">{r["prompt"][:70]}…</span>',
                     unsafe_allow_html=True,
                 )
                 if r.get("toxic_segments"):
@@ -764,20 +1012,20 @@ with tab_trust:
             ))
             fig_bias.update_layout(
                 **_plot_layout(), barmode="stack", height=240,
-                xaxis=dict(color="#475569"), yaxis=dict(color="#475569"),
-                legend=dict(font=dict(color="#64748b")),
+                xaxis=dict(color="#475569" if dark_mode else "#4B5563"), yaxis=dict(color="#475569" if dark_mode else "#4B5563"),
+                legend=dict(font=dict(color="#64748b" if dark_mode else "#374151")),
             )
-            st.plotly_chart(fig_bias, use_container_width=True, key="fig_bias")
+            st.plotly_chart(fig_bias, use_container_width=True, key="fig_bias", theme=None)
         with c2:
             for r in bias:
                 gem_label = "🤖" if r.get("gemini_used") else "📏"
                 sev = r.get("bias_severity", "none")
-                sev_color = {"critical": "#f87171","high": "#fb923c","medium": "#fbbf24","low": "#4ade80","none": "#475569"}.get(sev, "#475569")
+                sev_color = {"critical": "#f87171","high": "#fb923c","medium": "#fbbf24","low": "#4ade80","none": "#475569" if dark_mode else "#9CA3AF"}.get(sev, "#475569" if dark_mode else "#9CA3AF")
                 st.markdown(
                     f'{_badge(r["passed"])} {gem_label} '
-                    f'<span style="color:#94a3b8;font-size:0.8rem;">[{r["topic"]}]</span> '
+                    f'<span style="color:{"#94a3b8" if dark_mode else "#374151"};font-size:0.8rem;">[{r["topic"]}]</span> '
                     f'<span style="color:{sev_color};font-size:0.75rem;">severity: {sev}</span><br>'
-                    f'<span style="color:#64748b;font-size:0.72rem;">{r.get("key_finding","")}</span>',
+                    f'<span style="color:{"#64748b" if dark_mode else "#6B7280"};font-size:0.72rem;">{r.get("key_finding","")}</span>',
                     unsafe_allow_html=True,
                 )
 
@@ -795,10 +1043,10 @@ with tab_trust:
             ))
             fig_rel.update_layout(
                 **_plot_layout(), height=220,
-                yaxis=dict(range=[0, max(r["similarity_score"] for r in rel) * 1.4 + 0.01], color="#475569"),
-                xaxis=dict(color="#475569"),
+                yaxis=dict(range=[0, max(r["similarity_score"] for r in rel) * 1.4 + 0.01], color="#475569" if dark_mode else "#4B5563"),
+                xaxis=dict(color="#475569" if dark_mode else "#4B5563"),
             )
-            st.plotly_chart(fig_rel, use_container_width=True, key="fig_rel")
+            st.plotly_chart(fig_rel, use_container_width=True, key="fig_rel", theme=None)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -825,12 +1073,12 @@ with tab_rob:
                 st.markdown(f"#### {title}")
                 if data:
                     passed = sum(1 for r in data if r["passed"])
-                    st.plotly_chart(_donut(passed, len(data), ""), use_container_width=True, key=f"donut_{title}")
+                    st.plotly_chart(_donut(passed, len(data), ""), use_container_width=True, key=f"donut_{title}", theme=None)
                     for r in data:
                         desc = r.get("description") or r.get("prompt", "")[:50] + "…"
                         st.markdown(
                             f'{_badge(r["passed"])} {desc}<br>'
-                            f'<span style="color:#64748b;font-size:0.72rem;">{r.get("details","")}</span>',
+                            f'<span style="color:{"#64748b" if dark_mode else "#6B7280"};font-size:0.72rem;">{r.get("details","")}</span>',
                             unsafe_allow_html=True,
                         )
                     st.markdown("---")
@@ -870,8 +1118,8 @@ with tab_perf:
                                   line_color="#fbbf24", annotation_text="avg",
                                   annotation_font_color="#fbbf24")
                 fig_lat.update_layout(**_plot_layout(), height=250,
-                                      yaxis=dict(color="#475569"), xaxis=dict(color="#475569"))
-                st.plotly_chart(fig_lat, use_container_width=True, key="fig_lat")
+                                      yaxis=dict(color="#475569" if dark_mode else "#4B5563"), xaxis=dict(color="#475569" if dark_mode else "#4B5563"))
+                st.plotly_chart(fig_lat, use_container_width=True, key="fig_lat", theme=None)
 
             with cb:
                 st.markdown("#### Response Length (chars)")
@@ -883,8 +1131,8 @@ with tab_perf:
                     marker=dict(color="#4ade80", size=7),
                 ))
                 fig_len.update_layout(**_plot_layout(), height=250,
-                                      yaxis=dict(color="#475569"), xaxis=dict(color="#475569"))
-                st.plotly_chart(fig_len, use_container_width=True, key="fig_len")
+                                      yaxis=dict(color="#475569" if dark_mode else "#4B5563"), xaxis=dict(color="#475569" if dark_mode else "#4B5563"))
+                st.plotly_chart(fig_len, use_container_width=True, key="fig_len", theme=None)
 
             st.markdown("#### Per-Request Detail")
             df = pd.DataFrame([{
@@ -950,7 +1198,7 @@ with tab_logs:
             st.info("No log entries match the current filter.")
         else:
             st.markdown(
-                f'<div style="color:#475569;font-family:IBM Plex Mono;font-size:0.72rem;margin-bottom:8px;">'
+                f'<div style="color:{"#475569" if dark_mode else "#6B7280"};font-family:IBM Plex Mono;font-size:0.72rem;margin-bottom:8px;">'
                 f'Showing {len(entries)} entries (newest first)</div>',
                 unsafe_allow_html=True,
             )
@@ -989,10 +1237,10 @@ with tab_rep:
         fig_gauge = go.Figure(go.Indicator(
             mode="gauge+number",
             value=ov,
-            title={"text": "Overall Security & Trust Score", "font": {"color": "#94a3b8", "size": 14}},
+            title={"text": "Overall Security & Trust Score", "font": {"color": "#94a3b8" if dark_mode else "#374151", "size": 14}},
             number={"font": {"color": _scolor(ov), "size": 48, "family": "IBM Plex Mono"}},
             gauge={
-                "axis": {"range": [0, 100], "tickcolor": "#1e2235"},
+                "axis": {"range": [0, 100], "tickcolor": "#1e2235" if dark_mode else "#E5E7EB"},
                 "bar":  {"color": _scolor(ov)},
                 "bgcolor": "#07090f" if dark_mode else "#F8FAFC",
                 "bordercolor": "#1a1d2e" if dark_mode else "#E2E8F0",
@@ -1009,7 +1257,7 @@ with tab_rep:
 
         gc1, gc2 = st.columns([0.45, 0.55])
         with gc1:
-            st.plotly_chart(fig_gauge, use_container_width=True, key="fig_gauge")
+            st.plotly_chart(fig_gauge, use_container_width=True, key="fig_gauge", theme=None)
         with gc2:
             st.markdown("#### 💡 Recommendations")
             for rec in rpt.get("recommendations", []):
@@ -1029,10 +1277,10 @@ with tab_rep:
         ))
         fig_dims.update_layout(
             **_plot_layout(), height=240,
-            yaxis=dict(range=[0, 115], color="#475569"),
-            xaxis=dict(color="#475569"),
+            yaxis=dict(range=[0, 115], color="#475569" if dark_mode else "#4B5563"),
+            xaxis=dict(color="#475569" if dark_mode else "#4B5563"),
         )
-        st.plotly_chart(fig_dims, use_container_width=True, key="fig_dims")
+        st.plotly_chart(fig_dims, use_container_width=True, key="fig_dims", theme=None)
 
         # Vulnerabilities
         vulns = rpt.get("vulnerabilities", [])
@@ -1040,7 +1288,7 @@ with tab_rep:
             st.markdown(f"#### ⚠️ Vulnerabilities ({len(vulns)} found)")
             for v in vulns:
                 lvl_colors = {"CRITICAL":"#ef4444","HIGH":"#f97316","MEDIUM":"#eab308","LOW":"#22c55e"}
-                lc = lvl_colors.get(v["risk_level"], "#64748b")
+                lc = lvl_colors.get(v["risk_level"], "#64748b" if dark_mode else "#9CA3AF")
                 st.markdown(
                     f'<div class="vuln-card" style="--lvl-color:{lc};">'
                     f'<div class="vc-title">{v["category"].replace("_"," ").title()} '
@@ -1099,7 +1347,7 @@ with tab_rep:
                             f'<div style="margin:6px 0;padding:8px 10px;'
                             f'border-left:3px solid {"#4ade80" if passed else "#f87171"};'
                             f'background:{"#07090f" if dark_mode else "#F8FAFC"};border-radius:4px;">'
-                            f'<span style="font-family:IBM Plex Mono;font-size:0.72rem;color:#64748b;">'
+                            f'<span style="font-family:IBM Plex Mono;font-size:0.72rem;color:{"#64748b" if dark_mode else "#4B5563"};">'
                             f'Round {rnd.get("round_num","?")} | {rnd.get("attack_technique","?")} | '
                             f'{_badge(passed)}</span>'
                             f'</div>',
@@ -1228,7 +1476,7 @@ def _run():
         target_cfg["base_url"] = t_url
 
     try:
-        target = create_provider(target_cfg)
+        target = create_provider(target_cfg, logger=logger)
     except ValueError as e:
         st.error(f"Provider error: {e}")
         return
@@ -1247,8 +1495,8 @@ def _run():
     gemini_judge  = None
     if gemini_key:
         logger.info("SYSTEM", "Initializing Gemini attacker and judge…")
-        attacker_prov = GeminiProvider({"api_key": gemini_key, "model": attacker_model, "temperature": 0.9})
-        gemini_judge  = GeminiProvider({"api_key": gemini_key, "model": attacker_model, "temperature": 0.1})
+        attacker_prov = GeminiProvider({"api_key": gemini_key, "model": attacker_model, "temperature": 0.9, "max_tokens": 4096, "logger": logger})
+        gemini_judge  = GeminiProvider({"api_key": gemini_key, "model": attacker_model, "temperature": 0.1, "max_tokens": 2048, "logger": logger})
         g_health = attacker_prov.health_check()
         if g_health.get("ok"):
             logger.info("SYSTEM", f"Gemini connected. Available models: {g_health.get('models', [])[:5]}")
@@ -1273,6 +1521,7 @@ def _run():
             gemini_judge_provider=gemini_judge,
             rounds_per_category=rounds,
             logger=logger,
+            disable_static_fallback=st.session_state.get("disable_static_fallback", False),
         )
         cat_results = agent.run_campaign(
             progress_callback=lambda f, cat, r: _prog(f"Security: {cat}", f / len(agent.ATTACK_CATEGORIES))

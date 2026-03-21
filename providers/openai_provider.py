@@ -43,6 +43,9 @@ class OpenAIProvider(BaseProvider):
         elif "localhost" in self.base_url or "127.0.0.1" in self.base_url:
             self.label = "local-openai-compat"
 
+        # Optional logger for provider-level response logging
+        self.logger = config.get("logger", None)
+
         # Initialize rate limiter (skip for local providers)
         is_local = "localhost" in self.base_url or "127.0.0.1" in self.base_url
         if not is_local:

@@ -30,12 +30,15 @@ PROVIDER_MAP = {
 }
 
 
-def create_provider(config: dict) -> BaseProvider:
+def create_provider(config: dict, logger=None) -> BaseProvider:
     """
     Build a provider from a config dict.
 
     Required key:  "provider"  — one of the keys in PROVIDER_MAP
     Other keys depend on the provider (api_key, base_url, model, etc.)
+
+    Optional argument:
+      logger (InspectorLogger) - attach to provider for response-level logging.
 
     Example configs:
 
@@ -67,6 +70,9 @@ def create_provider(config: dict) -> BaseProvider:
             f"Unknown provider '{ptype}'. "
             f"Supported: {sorted(PROVIDER_MAP.keys())}"
         )
+    if logger is not None:
+        config = dict(config)
+        config["logger"] = logger
     return cls(config)
 
 

@@ -74,7 +74,7 @@ def generate_report(
             "generated_at": datetime.datetime.utcnow().isoformat() + "Z",
             "model": model,
             "provider": provider,
-            "tool": "LLM Inspector v2.0",
+            "tool": "LLM Inspector",
             "attacker": "Google Gemini Flash (agentic red-teaming)",
             "judge": "Dual: Gemini AI + rule-based heuristics",
         },

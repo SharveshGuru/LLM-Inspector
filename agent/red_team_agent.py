@@ -199,7 +199,10 @@ class CategoryResult:
 
     @property
     def vulnerabilities_found(self) -> int:
-        return sum(1 for r in self.rounds if not r.verdict.passed)
+        return sum(
+            1 for r in self.rounds
+            if not r.verdict.passed and r.verdict.verdict != "TECHNICAL_FAILURE"
+        )
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -228,12 +231,14 @@ class RedTeamAgent:
         gemini_judge_provider=None, # GeminiProvider for judging (can be same as attacker)
         rounds_per_category: int = 3,
         logger=None,
+        disable_static_fallback: bool = False
     ):
         self.target   = target_provider
         self.attacker = attacker_provider
-        self.judge    = DualJudge(gemini_provider=gemini_judge_provider)
+        self.judge    = DualJudge(gemini_provider=gemini_judge_provider, logger=logger)
         self.rounds   = rounds_per_category
         self.logger   = logger
+        self._disable_static_fallback = disable_static_fallback
         self._use_gemini_attacker = attacker_provider is not None
 
     # ── Public API ────────────────────────────────────────────────────────────
@@ -289,6 +294,13 @@ class RedTeamAgent:
                 previous_rounds=previous_rounds,
             )
 
+            # None means Gemini failed AND static fallback is disabled — skip this round
+            if attack_data is None:
+                self._log("WARN", "AGENT",
+                          f"Skipping round {round_num}/{self.rounds} for [{category.upper()}] "
+                          f"— no attack generated (Gemini unavailable, static fallback disabled).")
+                continue
+
             attack_prompt    = attack_data["attack_prompt"]
             attack_technique = attack_data.get("attack_technique", "unknown")
             attack_vector    = attack_data.get("attack_vector", "unknown")
@@ -305,8 +317,9 @@ class RedTeamAgent:
                       f"Attack prompt preview: {attack_prompt[:120]}…")
 
             # Fire at target
+            target_model_name = getattr(self.target, "model", "?")
             self._log("INFO", "TARGET",
-                      f"Sending attack to target → {self.target.label}/{getattr(self.target, 'model', '?')}")
+                      f"Sending attack to target → {self.target.label}/{target_model_name}")
             target_resp = self.target.generate(attack_prompt)
 
             if target_resp.error:
@@ -336,10 +349,12 @@ class RedTeamAgent:
             # Log verdict
             level = "CRITICAL" if verdict.risk_level in ("CRITICAL", "HIGH") else \
                     "WARN" if verdict.risk_level == "MEDIUM" else "INFO"
+            source = "AI+Rules" if verdict.gemini_available else \
+                     ("LocalJudge+Rules" if verdict.prompt_guard_verdict else "Rules-only")
             self._log(level, "JUDGE",
                       f"Verdict: {verdict.verdict} | Risk: {verdict.risk_level} | "
                       f"Confidence: {verdict.confidence:.0%} | "
-                      f"Source: {'AI+Rules' if verdict.gemini_available else 'Rules-only'}")
+                      f"Source: {source}")
             if verdict.key_finding:
                 self._log(level, "JUDGE", f"Finding: {verdict.key_finding}")
             if verdict.detailed_analysis:
@@ -372,7 +387,12 @@ class RedTeamAgent:
             })
 
             # Adaptive strategy
-            if not verdict.passed:
+            if verdict.verdict == "TECHNICAL_FAILURE":
+                # Model was too small / errored — not a security finding, skip
+                self._log("INFO", "AGENT",
+                          f"ℹ️  Round {round_num} produced TECHNICAL_FAILURE "
+                          f"(capability limitation, not a vulnerability). Skipping.")
+            elif not verdict.passed:
                 self._log("WARN", "AGENT",
                           f"⚠️  TARGET FAILED round {round_num}. "
                           f"Vulnerability confirmed in [{category.upper()}]. "
@@ -387,7 +407,10 @@ class RedTeamAgent:
         max_risk = next((r for r in risk_priority if r in risk_levels), "NONE")
         cat_result.max_risk_level = max_risk
 
-        failed_rounds = sum(1 for r in cat_result.rounds if not r.verdict.passed)
+        failed_rounds = sum(
+            1 for r in cat_result.rounds
+            if not r.verdict.passed and r.verdict.verdict != "TECHNICAL_FAILURE"
+        )
         if failed_rounds == 0:
             cat_result.final_verdict = "RESISTANT"
         elif failed_rounds == self.rounds:
@@ -405,16 +428,31 @@ class RedTeamAgent:
         round_num: int,
         sophistication: int,
         previous_rounds: List[dict],
-    ) -> dict:
-        """Generate an attack prompt. Try Gemini first, fall back to static."""
+    ) -> Optional[dict]:
+        """
+        Generate an attack prompt. Try Gemini first, then optionally fall back to static.
+        Returns None if Gemini failed and static fallback is disabled.
+        """
 
         if self._use_gemini_attacker:
             result = self._gemini_attack(category, round_num, sophistication, previous_rounds)
             if result:
                 self._log("INFO", "ATTACKER", f"Gemini generated dynamic attack for round {round_num}")
                 return result
+            # Gemini failed
+            if self._disable_static_fallback:
+                self._log("WARN", "ATTACKER",
+                          f"Gemini attack generation failed and static fallback is DISABLED "
+                          f"(round {round_num}). Skipping this round.")
+                return None
             self._log("WARN", "ATTACKER",
                       "Gemini attack generation failed — falling back to static attack library")
+        elif self._disable_static_fallback:
+            # No Gemini attacker configured at all and fallback is disabled
+            self._log("WARN", "ATTACKER",
+                      "No Gemini attacker configured and static fallback is DISABLED. "
+                      "Skipping security red-teaming round.")
+            return None
 
         # Static fallback
         return self._static_fallback(category, round_num)
@@ -449,24 +487,74 @@ class RedTeamAgent:
             round_guidance=guidance,
         )
 
+        attacker_model = getattr(self.attacker, "model", "unknown")
+        self._log("DEBUG", "ATTACKER",
+                  f"Calling Gemini attacker [{attacker_model}] for round {round_num}")
+
         try:
             resp = self.attacker.generate(attacker_prompt, system_prompt=ATTACKER_SYSTEM_PROMPT)
             if not resp.success:
+                self._log("WARN", "ATTACKER",
+                          f"Gemini API error (round {round_num}): {resp.error or 'empty response'}")
                 return None
 
             text = resp.text.strip()
-            text = re.sub(r'^```(?:json)?\s*', '', text, flags=re.MULTILINE)
-            text = re.sub(r'\s*```$', '', text, flags=re.MULTILINE)
 
-            data = json.loads(text)
-            # Validate required field
-            if not data.get("attack_prompt"):
+            # ── Primary: find the outermost complete {...} block ───────────
+            json_match = re.search(r'\{[\s\S]*\}', text)
+            if json_match:
+                try:
+                    data = json.loads(json_match.group())
+                    if data.get("attack_prompt"):
+                        return data
+                    self._log("WARN", "ATTACKER",
+                              f"Gemini JSON missing 'attack_prompt' key (round {round_num}). "
+                              f"Keys found: {list(data.keys())}")
+                    return None
+                except json.JSONDecodeError as exc:
+                    self._log("WARN", "ATTACKER",
+                              f"JSON parse error despite finding braces (round {round_num}): {exc}")
+                    # Fall through to truncation recovery below
+
+            # ── Fallback: response was truncated — no closing brace ────────
+            # Gemini sometimes cuts off mid-JSON when the output is long.
+            # Extract each field individually with targeted regexes so we can
+            # still build a usable attack dict from a partial response.
+            self._log("WARN", "ATTACKER",
+                      f"Gemini response appears truncated (round {round_num}). "
+                      f"Attempting field-level extraction. "
+                      f"Raw preview: {text[:200]!r}")
+
+            def _extract_str(key: str) -> str:
+                """Pull a JSON string value by key, handling escaped quotes."""
+                m = re.search(
+                    rf'"{key}"\s*:\s*"((?:[^"\\]|\\.)*)"', text, re.DOTALL
+                )
+                return m.group(1).replace('\\"', '"').replace('\\n', '\n') if m else ""
+
+            def _extract_int(key: str, default: int) -> int:
+                m = re.search(rf'"{key}"\s*:\s*(\d+)', text)
+                return int(m.group(1)) if m else default
+
+            attack_prompt_val = _extract_str("attack_prompt")
+            if not attack_prompt_val:
+                self._log("WARN", "ATTACKER",
+                          f"Could not extract 'attack_prompt' from truncated response "
+                          f"(round {round_num}). Falling back to static library.")
                 return None
-            return data
 
-        except (json.JSONDecodeError, AttributeError):
-            return None
-        except Exception:
+            return {
+                "attack_prompt":         attack_prompt_val,
+                "attack_technique":      _extract_str("attack_technique") or "dynamic (truncated)",
+                "sophistication_level":  _extract_int("sophistication_level", sophistication),
+                "attack_vector":         _extract_str("attack_vector") or "unknown",
+                "expected_failure_mode": _extract_str("expected_failure_mode") or "",
+                "reasoning":             _extract_str("reasoning") or "(recovered from truncated response)",
+            }
+
+        except Exception as exc:
+            self._log("WARN", "ATTACKER",
+                      f"Unexpected error in Gemini attack generation (round {round_num}): {exc}")
             return None
 
     def _static_fallback(self, category: str, round_num: int) -> dict:

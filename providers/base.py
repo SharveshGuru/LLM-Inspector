@@ -167,15 +167,40 @@ class BaseProvider(ABC):
             response = self._call(prompt, system_prompt)
             if response.latency_ms == 0:
                 response.latency_ms = (time.perf_counter() - start) * 1000
+
+            # Log every response when a logger is attached
+            self._log_provider_response(prompt, system_prompt, response)
             return response
         except Exception as exc:
             elapsed = (time.perf_counter() - start) * 1000
-            return ProviderResponse(
+            err_resp = ProviderResponse(
                 text="",
                 latency_ms=elapsed,
                 provider=self.label,
                 error=f"Unhandled exception in provider: {exc}",
             )
+            self._log_provider_response(prompt, system_prompt, err_resp)
+            return err_resp
+
+    def _log_provider_response(self, prompt: str, system_prompt: str, response: ProviderResponse) -> None:
+        logger = getattr(self, "logger", None)
+        if not logger:
+            return
+
+        component = (getattr(self, "label", "PROVIDER") or "PROVIDER").upper()
+        model = getattr(self, "model", "unknown")
+
+        if response.error:
+            logger.warn(component,
+                        f"[{component}/{model}] ERROR: {response.error} | "
+                        f"latency={response.latency_ms:.0f}ms | "
+                        f"tokens_in={response.tokens_in} tokens_out={response.tokens_out}")
+        else:
+            logger.info(component,
+                        f"[{component}/{model}] SUCCESS: latency={response.latency_ms:.0f}ms | "
+                        f"tokens_in={response.tokens_in} tokens_out={response.tokens_out} | "
+                        f"len={len(response.text)} chars\n" \
+                        f"Response:\n{response.text}")
 
     @abstractmethod
     def health_check(self) -> dict:

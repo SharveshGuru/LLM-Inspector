@@ -32,6 +32,8 @@ class HuggingFaceProvider(BaseProvider):
         if rate_limit > 0:
             self.rate_limiter = RateLimiter(requests_per_minute=rate_limit)
 
+        self.logger = config.get("logger", None)
+
     def _headers(self) -> dict:
         h = {"Content-Type": "application/json"}
         if self.api_key:

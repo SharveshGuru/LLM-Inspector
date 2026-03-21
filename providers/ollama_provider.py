@@ -30,6 +30,8 @@ class OllamaProvider(BaseProvider):
         self.max_tokens = config.get("max_tokens", 1024)
         self.temperature = config.get("temperature", 0.7)
 
+        self.logger = config.get("logger", None)
+
     def _call(self, prompt: str, system_prompt: str = "") -> ProviderResponse:
         # Use /api/chat for system prompt support (Ollama ≥ 0.1.14)
         url = f"{self.base_url}/api/chat"

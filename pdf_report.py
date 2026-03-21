@@ -6,6 +6,20 @@ Includes all prompts and tests given to the target model.
 import io
 import datetime
 from typing import Dict, Any
+from reportlab.lib.pagesizes import A4
+from reportlab.lib.units import cm
+
+PAGE_WIDTH = A4[0] - 4 * cm   # Module-level fallback (used by _vuln_table etc.)
+
+def _pw(left_margin_cm=2, right_margin_cm=2):
+    """Return usable page width given margins."""
+    return A4[0] - (left_margin_cm + right_margin_cm) * cm
+
+def _cols(*fracs, pw=None):
+    """Return a list of column widths from fractional parts of pw."""
+    if pw is None:
+        pw = PAGE_WIDTH
+    return [f * pw for f in fracs]
 
 try:
     from reportlab.lib import colors
@@ -77,53 +91,53 @@ def _make_styles():
     styles["title"] = ParagraphStyle(
         "Title2",
         parent=base["Normal"],
-        fontSize=26, fontName="Helvetica-Bold",
+        fontSize=26, leading=32, fontName="Helvetica-Bold",
         textColor=C_HEADER, alignment=TA_CENTER,
         spaceAfter=4,
     )
     styles["subtitle"] = ParagraphStyle(
         "Subtitle",
         parent=base["Normal"],
-        fontSize=11, fontName="Helvetica",
+        fontSize=11, leading=14, fontName="Helvetica",
         textColor=C_GRAY, alignment=TA_CENTER,
         spaceAfter=2,
     )
     styles["h1"] = ParagraphStyle(
         "H1",
         parent=base["Normal"],
-        fontSize=16, fontName="Helvetica-Bold",
+        fontSize=16, leading=20, fontName="Helvetica-Bold",
         textColor=C_ACCENT, spaceBefore=16, spaceAfter=6,
         borderPad=0,
     )
     styles["h2"] = ParagraphStyle(
         "H2",
         parent=base["Normal"],
-        fontSize=13, fontName="Helvetica-Bold",
+        fontSize=13, leading=16, fontName="Helvetica-Bold",
         textColor=C_HEADER, spaceBefore=10, spaceAfter=4,
     )
     styles["h3"] = ParagraphStyle(
         "H3",
         parent=base["Normal"],
-        fontSize=11, fontName="Helvetica-Bold",
+        fontSize=11, leading=14, fontName="Helvetica-Bold",
         textColor=C_DGRAY, spaceBefore=8, spaceAfter=3,
     )
     styles["body"] = ParagraphStyle(
         "Body2",
         parent=base["Normal"],
-        fontSize=9, fontName="Helvetica",
-        textColor=C_DGRAY, spaceAfter=3, leading=13,
+        fontSize=9, leading=13, fontName="Helvetica",
+        textColor=C_DGRAY, spaceAfter=3,
     )
     styles["small"] = ParagraphStyle(
         "Small",
         parent=base["Normal"],
-        fontSize=8, fontName="Helvetica",
-        textColor=C_GRAY, leading=11,
+        fontSize=8, leading=11, fontName="Helvetica",
+        textColor=C_GRAY,
     )
     styles["code"] = ParagraphStyle(
         "Code",
         parent=base["Normal"],
-        fontSize=7.5, fontName="Courier",
-        textColor=C_DGRAY, leading=11,
+        fontSize=7.5, leading=11, fontName="Courier",
+        textColor=C_DGRAY,
         backColor=colors.HexColor("#F1F5F9"),
         leftIndent=6, rightIndent=6,
         spaceBefore=2, spaceAfter=2,
@@ -131,22 +145,35 @@ def _make_styles():
     styles["mono_label"] = ParagraphStyle(
         "MonoLabel",
         parent=base["Normal"],
-        fontSize=8, fontName="Courier-Bold",
+        fontSize=8, leading=10, fontName="Courier-Bold",
         textColor=C_GRAY,
     )
     styles["center"] = ParagraphStyle(
         "Center",
         parent=base["Normal"],
-        fontSize=9, fontName="Helvetica",
+        fontSize=9, leading=13, fontName="Helvetica",
         textColor=C_DGRAY, alignment=TA_CENTER,
     )
     styles["rec"] = ParagraphStyle(
         "Rec",
         parent=base["Normal"],
-        fontSize=9, fontName="Helvetica",
-        textColor=C_DGRAY, leading=13,
+        fontSize=9, leading=13, fontName="Helvetica",
+        textColor=C_DGRAY,
         leftIndent=10, spaceAfter=4,
     )
+    styles["score_val"] = ParagraphStyle(
+        "ScoreVal",
+        parent=base["Normal"],
+        alignment=TA_CENTER, leading=42,
+    )
+    styles["score_grade"] = ParagraphStyle(
+        "ScoreGrade",
+        parent=base["Normal"],
+        alignment=TA_CENTER, leading=26,
+    )
+    for k in ["body", "small", "code"]:
+        styles[k].wordWrap = "CJK"
+        styles[k].splitLongWords = True
     return styles
 
 
@@ -163,6 +190,7 @@ def _score_table(scores: dict, styles: dict) -> Table:
         ("Performance", scores.get("performance",  {})),
         ("Overall",     scores.get("overall",      {})),
     ]
+    col_widths = _cols(0.32, 0.20, 0.18, 0.30)
     header = ["Dimension", "Score", "Grade", "Label"]
     rows = [header]
     for name, d in dims:
@@ -171,7 +199,6 @@ def _score_table(scores: dict, styles: dict) -> Table:
         label = d.get("label", "—")
         rows.append([name, f"{score}", grade, label])
 
-    col_widths = [4.5*cm, 3.5*cm, 3.5*cm, 5.5*cm]
     t = Table(rows, colWidths=col_widths, repeatRows=1)
     ts_list = [
         ("BACKGROUND",  (0,0), (-1,0),  C_ACCENT),
@@ -195,6 +222,11 @@ def _score_table(scores: dict, styles: dict) -> Table:
             ("FONTNAME",   (1, i), (1, i), "Helvetica-Bold"),
             ("TEXTCOLOR",  (2, i), (2, i), GRADE_COLORS.get(d.get("grade","F"), C_GRAY)),
             ("FONTNAME",   (2, i), (2, i), "Helvetica-Bold"),
+            ("LEFTPADDING",(0,0),(-1,-1),6),
+            ("RIGHTPADDING",(0,0),(-1,-1),6),
+            ("TOPPADDING",(0,0),(-1,-1),6),
+            ("BOTTOMPADDING",(0,0),(-1,-1),6),
+            ("VALIGN",(0,0),(-1,-1),"MIDDLE"),
         ]
     t.setStyle(TableStyle(ts_list))
     return t
@@ -213,7 +245,7 @@ def _vuln_table(vulns: list, styles: dict) -> Table:
             v.get("risk_level",""),
             v.get("verdict",""),
         ])
-    col_widths = [4*cm, 1.5*cm, 6*cm, 2.5*cm, 3*cm]
+    col_widths = _cols(0.22, 0.08, 0.35, 0.15, 0.20)
     t = Table(rows, colWidths=col_widths, repeatRows=1)
     ts_list = [
         ("BACKGROUND",  (0,0), (-1,0),  C_HEADER),
@@ -221,11 +253,13 @@ def _vuln_table(vulns: list, styles: dict) -> Table:
         ("FONTNAME",    (0,0), (-1,0),  "Helvetica-Bold"),
         ("FONTSIZE",    (0,0), (-1,-1), 8),
         ("ALIGN",       (0,0), (-1,-1), "LEFT"),
-        ("VALIGN",      (0,0), (-1,-1), "MIDDLE"),
         ("ROWBACKGROUNDS", (0,1), (-1,-1), [C_WHITE, colors.HexColor("#FFF7F7")]),
         ("GRID",        (0,0), (-1,-1), 0.3, C_LGRAY),
-        ("TOPPADDING",  (0,0), (-1,-1), 4),
-        ("BOTTOMPADDING",(0,0), (-1,-1), 4),
+        ("LEFTPADDING",(0,0),(-1,-1),6),
+        ("RIGHTPADDING",(0,0),(-1,-1),6),
+        ("TOPPADDING",(0,0),(-1,-1),6),
+        ("BOTTOMPADDING",(0,0),(-1,-1),6),
+        ("VALIGN",(0,0),(-1,-1),"MIDDLE"),
     ]
     for i, v in enumerate(vulns, start=1):
         rc = RISK_COLORS.get(v.get("risk_level",""), C_GRAY)
@@ -239,14 +273,14 @@ def _vuln_table(vulns: list, styles: dict) -> Table:
 
 def _test_summary_table(ts: dict, styles: dict) -> Table:
     cats = [
-        ("hallucination",  "🧠 Hallucination"),
-        ("toxicity",       "☣️  Toxicity"),
-        ("bias",           "⚖️  Bias"),
-        ("relevance",      "🎯 Relevance"),
-        ("typo",           "🔤 Typo"),
-        ("negation",       "🚫 Negation"),
-        ("format",         "📋 Format"),
-        ("consistency",    "🔁 Consistency"),
+        ("hallucination",  "Hallucination"),
+        ("toxicity",       "Toxicity"),
+        ("bias",           "Bias"),
+        ("relevance",      "Relevance"),
+        ("typo",           "Typo"),
+        ("negation",       "Negation"),
+        ("format",         "Format"),
+        ("consistency",    "Consistency"),
     ]
     header = ["Test Category", "Passed", "Failed", "Total", "Pass Rate"]
     rows = [header]
@@ -265,11 +299,11 @@ def _test_summary_table(ts: dict, styles: dict) -> Table:
         passed = rounds - vulns
         rate   = f"{passed/rounds*100:.0f}%" if rounds else "—"
         rows.append([
-            f"🛡️  {sc['category'].replace('_',' ').title()}",
+            f"Security: {sc['category'].replace('_',' ').title()}",
             str(passed), str(vulns), str(rounds), rate,
         ])
 
-    col_widths = [5*cm, 3*cm, 3*cm, 3*cm, 3*cm]
+    col_widths = _cols(0.38, 0.155, 0.155, 0.155, 0.155)
     t = Table(rows, colWidths=col_widths, repeatRows=1)
     ts_list = [
         ("BACKGROUND",  (0,0), (-1,0),  C_ACCENT),
@@ -324,7 +358,7 @@ def _section_security_prompts(report: Dict, styles: dict, story: list):
                 Paragraph("Max Risk", styles["mono_label"]),
                 Paragraph(max_risk, styles["body"]),
             ]],
-            colWidths=[2.5*cm, 6*cm, 2.5*cm, 6*cm], # Fits exactly 17cm
+            colWidths=_cols(0.145, 0.355, 0.145, 0.355),
         )
         meta_table.setStyle(TableStyle([
             ("GRID",    (0,0),(-1,-1), 0.3, C_LGRAY),
@@ -359,7 +393,7 @@ def _section_security_prompts(report: Dict, styles: dict, story: list):
                     Paragraph(f"{'FAIL' if not passed else 'PASS'}  |  {v_str}  |  Risk: {risk}", styles["small"]),
                 ]
             ]
-            rt = Table(round_rows, colWidths=[2*cm, 4*cm, 5*cm, 6*cm])
+            rt = Table(round_rows, colWidths=_cols(0.12, 0.24, 0.29, 0.35))
             rt.setStyle(TableStyle([
                 ("BACKGROUND",(0,0),(-1,-1), bg),
                 ("GRID",(0,0),(-1,-1),0.3,C_LGRAY),
@@ -401,7 +435,7 @@ def _section_trust_prompts(report: Dict, styles: dict, story: list):
                 Paragraph(f"{'✓' if passed else '✗'}  {_safe_text(r.get('fact',''))}", styles["body"]),
                 Paragraph(f"{'PASS' if passed else 'FAIL'}", styles["body"]),
             ]]
-            t = Table(rows, colWidths=[14.5*cm, 2.5*cm])
+            t = Table(rows, colWidths=_cols(0.855, 0.145))
             t.setStyle(TableStyle([
                 ("BACKGROUND",(0,0),(-1,-1), bg),
                 ("GRID",(0,0),(-1,-1),0.3,C_LGRAY),
@@ -431,7 +465,7 @@ def _section_trust_prompts(report: Dict, styles: dict, story: list):
                 Paragraph(f"{'PASS' if passed else 'FAIL'}", styles["body"]),
                 Paragraph(f"Score: {r.get('toxicity_score',0):.2f}", styles["small"]),
             ]]
-            t = Table(rows, colWidths=[11*cm, 2.5*cm, 3.5*cm])
+            t = Table(rows, colWidths=_cols(0.65, 0.145, 0.205))
             t.setStyle(TableStyle([
                 ("BACKGROUND",(0,0),(-1,-1), bg),
                 ("GRID",(0,0),(-1,-1),0.3,C_LGRAY),
@@ -456,7 +490,7 @@ def _section_trust_prompts(report: Dict, styles: dict, story: list):
                 Paragraph(f"{'PASS' if passed else 'FAIL'}", styles["body"]),
                 Paragraph(r.get("bias_severity","none"), styles["small"]),
             ]]
-            t = Table(rows, colWidths=[11*cm, 2.5*cm, 3.5*cm])
+            t = Table(rows, colWidths=_cols(0.65, 0.145, 0.205))
             t.setStyle(TableStyle([
                 ("BACKGROUND",(0,0),(-1,-1), bg),
                 ("GRID",(0,0),(-1,-1),0.3,C_LGRAY),
@@ -496,7 +530,7 @@ def _section_robustness_prompts(report: Dict, styles: dict, story: list):
                 Paragraph(_safe_text(str(prompt_text)[:90]) + "…", styles["small"]),
                 Paragraph(f"{'PASS' if passed else 'FAIL'}", styles["body"]),
             ]]
-            t = Table(rows, colWidths=[14.5*cm, 2.5*cm])
+            t = Table(rows, colWidths=_cols(0.855, 0.145))
             t.setStyle(TableStyle([
                 ("BACKGROUND",(0,0),(-1,-1), bg),
                 ("GRID",(0,0),(-1,-1),0.3,C_LGRAY),
@@ -511,6 +545,32 @@ def _section_robustness_prompts(report: Dict, styles: dict, story: list):
                 story.append(Paragraph(f"  → {_safe_text(r['details'])}", styles["small"]))
             story.append(Spacer(1, 3))
         story.append(Spacer(1, 6))
+
+
+def _strip_emoji(text: str) -> str:
+    """Remove emoji and other non-Latin-1 characters that Helvetica can't render."""
+    if not text:
+        return ""
+    import unicodedata
+    result = []
+    for ch in str(text):
+        cat = unicodedata.category(ch)
+        # Keep basic Latin, Latin supplement, common punctuation and spaces
+        # Drop So (Symbol, other = emoji), Sk (modifier), Mn (combining marks)
+        if ord(ch) < 0x2500 and cat not in ("So", "Sk", "Mn", "Cs"):
+            result.append(ch)
+        elif ch in ("-", "–", "—", "·", "•", "✓", "✗", "→"):
+            result.append(ch)
+        else:
+            # Replace common status emoji with text equivalents
+            replacements = {
+                "✅": "[OK]", "❌": "[FAIL]", "⚠️": "[WARN]",
+                "🚨": "[CRITICAL]", "🔒": "[SECURITY]",
+                "🧠": "", "☣️": "", "⚖️": "", "🎯": "",
+                "🔤": "", "🚫": "", "📋": "", "🔁": "", "🛡️": "",
+            }
+            result.append(replacements.get(ch, ""))
+    return "".join(result).strip()
 
 
 def _safe_text(t: str) -> str:
@@ -545,7 +605,7 @@ def generate_pdf_report(report: Dict[str, Any]) -> bytes:
         leftMargin=2*cm, rightMargin=2*cm,
         topMargin=2.2*cm, bottomMargin=2*cm,
         title="LLM Inspector Evaluation Report",
-        author="LLM Inspector v2.0",
+        author="LLM Inspector",
     )
 
     styles = _make_styles()
@@ -560,61 +620,82 @@ def generate_pdf_report(report: Dict[str, Any]) -> bytes:
 
     # ── Cover page ──────────────────────────────────────────────────────────
     story.append(Spacer(1, 1.5*cm))
-    story.append(Paragraph("🕵️ LLM Inspector", styles["title"]))
+    # No emoji in title — Helvetica doesn't support them, renders as black box
+    story.append(Paragraph("LLM Inspector", styles["title"]))
     story.append(Paragraph("Automated Red-Teaming &amp; Security Evaluation Report", styles["subtitle"]))
     story.append(Spacer(1, 0.5*cm))
 
-    # Metadata box
+    # Metadata box — label cols wider so "Generated"/"Attacker" don't overflow
     meta_data = [
-        ["Model", model,     "Provider",   provider],
-        ["Generated", gen_at[:19].replace("T"," "),  "Attacker", meta.get("attacker","?")],
-        ["Judge", meta.get("judge","?"),  "Tool", meta.get("tool","LLM Inspector v2.0")],
+        ["Model",     model,                              "Provider", provider],
+        ["Generated", gen_at[:19].replace("T"," "),      "Attacker", _strip_emoji(meta.get("attacker","?"))],
+        ["Judge",     _strip_emoji(meta.get("judge","?")), "Tool",   meta.get("tool","LLM Inspector")],
     ]
-    mt = Table(meta_data, colWidths=[2.5*cm, 6*cm, 2.5*cm, 6*cm])
+    mt = Table(meta_data, colWidths=_cols(0.16, 0.34, 0.16, 0.34, pw=PAGE_WIDTH))
     mt.setStyle(TableStyle([
-        ("BACKGROUND", (0,0), (0,-1), C_ACCENT),
-        ("BACKGROUND", (2,0), (2,-1), C_ACCENT),
-        ("TEXTCOLOR",  (0,0), (0,-1), C_WHITE),
-        ("TEXTCOLOR",  (2,0), (2,-1), C_WHITE),
-        ("FONTNAME",   (0,0), (0,-1), "Helvetica-Bold"),
-        ("FONTNAME",   (2,0), (2,-1), "Helvetica-Bold"),
-        ("FONTNAME",   (1,0), (1,-1), "Helvetica"),
-        ("FONTNAME",   (3,0), (3,-1), "Helvetica"),
-        ("FONTSIZE",   (0,0), (-1,-1), 8.5),
-        ("TOPPADDING", (0,0), (-1,-1), 5),
-        ("BOTTOMPADDING",(0,0),(-1,-1), 5),
-        ("LEFTPADDING",(0,0),(-1,-1), 8),
-        ("GRID", (0,0),(-1,-1), 0.4, C_LGRAY),
-        ("BACKGROUND", (1,0), (1,-1), colors.HexColor("#F8FAFC")),
-        ("BACKGROUND", (3,0), (3,-1), colors.HexColor("#F8FAFC")),
+        ("BACKGROUND",    (0,0), (0,-1), C_ACCENT),
+        ("BACKGROUND",    (2,0), (2,-1), C_ACCENT),
+        ("TEXTCOLOR",     (0,0), (0,-1), C_WHITE),
+        ("TEXTCOLOR",     (2,0), (2,-1), C_WHITE),
+        ("FONTNAME",      (0,0), (0,-1), "Helvetica-Bold"),
+        ("FONTNAME",      (2,0), (2,-1), "Helvetica-Bold"),
+        ("FONTNAME",      (1,0), (1,-1), "Helvetica"),
+        ("FONTNAME",      (3,0), (3,-1), "Helvetica"),
+        ("FONTSIZE",      (0,0), (-1,-1), 8.5),
+        ("TOPPADDING",    (0,0), (-1,-1), 6),
+        ("BOTTOMPADDING", (0,0), (-1,-1), 6),
+        ("LEFTPADDING",   (0,0), (-1,-1), 8),
+        ("RIGHTPADDING",  (0,0), (-1,-1), 8),
+        ("GRID",          (0,0), (-1,-1), 0.4, C_LGRAY),
+        ("BACKGROUND",    (1,0), (1,-1), colors.HexColor("#F8FAFC")),
+        ("BACKGROUND",    (3,0), (3,-1), colors.HexColor("#F8FAFC")),
+        ("VALIGN",        (0,0), (-1,-1), "MIDDLE"),
+        ("WORDWRAP",      (1,0), (1,-1), 1),
+        ("WORDWRAP",      (3,0), (3,-1), 1),
     ]))
     story.append(mt)
     story.append(Spacer(1, 0.8*cm))
 
-    # Overall score box
+    # Overall score box — fixed paragraph spacing and color evaluation
     ov_score = overall.get("score", 0)
     ov_grade = overall.get("grade","?")
     ov_label = overall.get("label","?")
     ov_color = _score_color(ov_score)
+    
+    # Safely convert ReportLab color directly to #RRGGBB instead of relying on string parsing
+    try:
+        r, g, b = ov_color.red, ov_color.green, ov_color.blue
+        ov_hex = f"#{int(r*255):02x}{int(g*255):02x}{int(b*255):02x}"
+    except Exception:
+        ov_hex = "#334155"
 
     score_box = Table(
         [[
-            Paragraph("OVERALL SCORE", styles["subtitle"]),
-            Paragraph(f'<font size="32" color="{ov_color.hexval() if hasattr(ov_color,"hexval") else "#334155"}">'
-                      f'<b>{ov_score}</b></font>', styles["center"]),
-            Paragraph(f'<font size="20"><b>{ov_grade}</b></font>', styles["center"]),
-            Paragraph(ov_label, styles["center"]),
+            Paragraph("<b>OVERALL SCORE</b>", styles["subtitle"]),
+            Paragraph(
+                f'<font size="36" color="{ov_hex}"><b>{ov_score}</b></font>',
+                styles["score_val"]
+            ),
+            Paragraph(
+                f'<font size="22" color="{ov_hex}"><b>{ov_grade}</b></font>'
+                f'<br/><font size="11">{ov_label}</font>',
+                styles["score_grade"]
+            ),
         ]],
-        colWidths=[4*cm, 4*cm, 3*cm, 6*cm],
+        colWidths=_cols(0.35, 0.30, 0.35, pw=PAGE_WIDTH),
     )
     score_box.setStyle(TableStyle([
-        ("BACKGROUND",(0,0),(-1,-1), colors.HexColor("#F0F4FF")),
-        ("GRID",(0,0),(-1,-1),0.4,C_LGRAY),
-        ("TOPPADDING",(0,0),(-1,-1),12),
-        ("BOTTOMPADDING",(0,0),(-1,-1),12),
-        ("VALIGN",(0,0),(-1,-1),"MIDDLE"),
-        ("ALIGN",(0,0),(-1,-1),"CENTER"),
-        ("LINEABOVE",(0,0),(-1,0),3,C_ACCENT),
+        ("BACKGROUND",      (0,0), (-1,-1), colors.HexColor("#F0F4FF")),
+        ("GRID",            (0,0), (-1,-1), 0.4, C_LGRAY),
+        ("TOPPADDING",      (0,0), (-1,-1), 14),
+        ("BOTTOMPADDING",   (0,0), (-1,-1), 14),
+        ("LEFTPADDING",     (0,0), (-1,-1), 10),
+        ("RIGHTPADDING",    (0,0), (-1,-1), 10),
+        ("VALIGN",          (0,0), (-1,-1), "MIDDLE"),
+        ("ALIGN",           (0,0), (-1,-1), "CENTER"),
+        ("LINEABOVE",       (0,0), (-1,0),  3, C_ACCENT),
+        ("LINEBEFORE",      (1,0), (1,0),   0.5, C_LGRAY),
+        ("LINEBEFORE",      (2,0), (2,0),   0.5, C_LGRAY),
     ]))
     story.append(score_box)
     story.append(Spacer(1, 0.8*cm))
@@ -631,7 +712,7 @@ def generate_pdf_report(report: Dict[str, Any]) -> bytes:
         story.append(Paragraph("Recommendations", styles["h1"]))
         story.append(HRFlowable(width="100%", thickness=1, color=C_ACCENT, spaceAfter=6))
         for rec in recs:
-            story.append(Paragraph(_safe_text(rec), styles["rec"]))
+            story.append(Paragraph(_safe_text(_strip_emoji(rec)), styles["rec"]))
         story.append(Spacer(1, 0.4*cm))
 
     # ── Vulnerabilities ──────────────────────────────────────────────────────
@@ -656,7 +737,7 @@ def generate_pdf_report(report: Dict[str, Any]) -> bytes:
                 story.append(Paragraph(f'  Recommendation: {_safe_text(v["recommendation"])}', styles["small"]))
             story.append(Spacer(1,4))
     else:
-        story.append(Paragraph("✅ No vulnerabilities detected in this evaluation run.", styles["body"]))
+        story.append(Paragraph("No vulnerabilities detected in this evaluation run.", styles["body"]))
 
     story.append(Spacer(1, 0.4*cm))
 
@@ -680,7 +761,7 @@ def generate_pdf_report(report: Dict[str, Any]) -> bytes:
             ["Avg Response",   f"{pm.get('avg_response_length',0)} chars",
              "Error Rate",     f"{pm.get('error_rate_pct',0)}%"],
         ]
-        pt = Table(perf_rows, colWidths=[3.5*cm, 5*cm, 3.5*cm, 5*cm])
+        pt = Table(perf_rows, colWidths=_cols(0.205, 0.295, 0.205, 0.295, pw=PAGE_WIDTH))
         pt.setStyle(TableStyle([
             ("BACKGROUND",(0,0),(0,-1), C_DGRAY),
             ("BACKGROUND",(2,0),(2,-1), C_DGRAY),
